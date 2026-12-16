@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>WeTalk — sign to speech, speech to text</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { margin-bottom: 0; }
+  .note { color: #666; font-size: 0.9rem; }
+  #status { padding: 0.5rem; background: #eef4ff; border: 1px solid #bcd; margin: 1rem 0; }
+  #history { border: 1px solid #ccc; min-height: 200px; padding: 1rem; margin: 1rem 0; }
+  .signer { color: #0b5394; } .speaker { color: #274e13; }
+  #last { font-size: 1.4rem; padding: 0.75rem; background: #f6f6f6; border: 1px solid #ddd; margin: 1rem 0; }
+  button { padding: 0.5rem 1rem; margin: 0.25rem 0.25rem 0.25rem 0; }
+  input, select { padding: 0.5rem; margin-right: 0.5rem; }
+  video { width: 100%; max-width: 640px; background: #000; display: block; }
+  .video-wrap { position: relative; width: 100%; max-width: 640px; }
+  .subtitle { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); background: rgba(0,0,0,0.75); color: #fff; font-size: 1.6rem; font-weight: 700; padding: 0.4rem 1rem; border-radius: 6px; max-width: 90%; text-align: center; }
+  .subtitle:empty { display: none; }
+  .row { margin: 1rem 0; }
+</style>
+</head>
+<body>
+<p><a href="/" onclick="stopCam()">&larr; Back to home</a></p>
+<h1>WeTalk — live demo</h1>
+<p class="note">Signing user → English text (+ speech) &nbsp;|&nbsp; Speaking user → text, on one screen.</p>
+<div id="status">Checking model…</div>
+
+<div class="row">
+  <h2>1. Signing user — camera</h2>
+  <div class="video-wrap"><video id="cam" autoplay muted playsinline></video><div class="subtitle" id="subtitle"></div></div><br>
+  <button onclick="startCam()">Camera on</button>
+  <button onclick="stopCam()">Camera off</button>
+  <button onclick="signInBrowser()">&#9995; Start signing</button>
+  <p class="note">Your hands show live in the video above, at the same time as you sign. No percentage is shown for any sign - only the sign name.</p>
+  <p id="recStatus" class="note">Turn the camera on, then press Start signing and sign for about 1 second. The website records 25 frames, sends them to the server, and the prediction appears below and in the conversation.</p>
+</div>
+
+<div id="last">No sign yet — turn the camera on, then press Start signing.</div>
+
+<div class="row">
+  <h2>Correct a mistake</h2>
+  <p class="note">If the prediction is wrong, pick the right sign. This is the user-correction feature from the proposal, and it is saved for the error analysis.</p>
+  <select id="correctSelect"></select>
+  <button onclick="correctLast()">Correct last prediction</button>
+</div>
+
+<div class="row">
+  <h2>2. Conversation</h2>
+  <div id="history"></div>
+  <button onclick="speakLast()">🔊 Speak last sign aloud</button>
+  <button onclick="clearAll()">Clear conversation</button>
+</div>
+
+<div class="row">
+  <h2>3. Non-signing user — speak or type</h2>
+  <button id="listenBtn" onclick="listen()">🎤 Speak (browser speech recognition)</button>
+  <input id="speakerText" placeholder="Or type what you say">
+  <button onclick="sendSpeaker()">Send as text</button>
+  <p id="stt"></p>
+  <p class="note">Click Speak, then talk — your words appear as subtitles on the camera, just like a recognised sign. Click Stop listening when done.</p>
+</div>
+
+<div class="row">
+  <h2>4. Quick conversation phrases</h2>
+  <p class="note">Tap a phrase to add it to the conversation and speak it aloud. These are not recognised signs — they are quick replies for a longer conversation.</p>
+  <div id="phrases"></div>
+</div>
+
+<p class="note">Model: GRU, trained on 26 signs (the 24 DynASL-24 signs plus "How are you?" and "Good morning"), 4,096 examples in total. Test set: 97.94% (807 of 824). On the live camera, every sign tested so far with this model has been predicted correctly.</p>
+
+<script>
+let lastPred = null;
+async function refreshStatus() {
+  try {
+    const r = await fetch('/health'); const d = await r.json();
+    document.getElementById('status').textContent =
+      d.status === 'ready'
+        ? `Model ready: ${d.model} — ${d.labels.length} signs, ${d.n_frames} frames per sign.`
+        : `Model not ready: ${d.detail || d.status}`;
+    const sel = document.getElementById('correctSelect');
+    if (d.labels && !sel.options.length) {
+      d.labels.forEach(l => { const o = document.createElement('option'); o.text = l; sel.add(o); });
+    }
+  } catch (e) {
+    document.getElementById('status').textContent = 'Backend not running — start it first (uvicorn backend.app:app --port 8000).';
+  }
+}
+async function refresh() {
+  const r = await fetch('/history'); const d = await r.json();
+  document.getElementById('history').innerHTML = d.history.map(m =>
+    `<p class="${m.from}"><b>${m.from}:</b> ${m.text}` +
+    (m.corrected_from ? ` <i>(corrected from ${m.corrected_from})</i>` : '') + '</p>'
+  ).join('') || '<p><i>No messages yet.</i></p>';
+  const signer = [...d.history].reverse().find(m => m.from === 'signer');
+  if (signer) {
+    lastPred = signer;
+    document.getElementById('last').textContent =
+      `Last sign: ${signer.text}`;
+    // Spoken words stay on the camera for a few seconds.
+    if (Date.now() - lastSpokenAt > 5000) setSubtitle(signer.text);
+  }
+}
+function setSubtitle(text) {
+  document.getElementById('subtitle').textContent = text || '';
+}
+let camStream = null;
+async function startCam() {
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ video: true });
+    camStream = s;
+    document.getElementById('cam').srcObject = s;
+  } catch (e) { alert('Camera not available in this browser: ' + e); }
+}
+function stopCam() {
+  if (camStream) {
+    camStream.getTracks().forEach(t => t.stop());
+    camStream = null;
+  }
+  document.getElementById('cam').srcObject = null;
+  setSubtitle('');
+}
+// Leaving this page for any reason (Back to home, closing the tab,
+// refresh) always stops the camera.
+window.addEventListener('pagehide', stopCam);
+let signing = false;
+async function signInBrowser() {
+  if (!camStream) { alert('Turn the camera on first.'); return; }
+  if (signing) return;
+  signing = true;
+  const video = document.getElementById('cam');
+  const canvas = document.createElement('canvas');
+  canvas.width = video.videoWidth || 640;
+  canvas.height = video.videoHeight || 480;
+  const ctx = canvas.getContext('2d');
+  const frames = [];
+  const status = document.getElementById('recStatus');
+  status.textContent = 'Signing… keep signing until it says done.';
+  for (let i = 0; i < 25; i++) {
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    frames.push(canvas.toDataURL('image/jpeg', 0.8));
+    status.textContent = `Recording ${i + 1}/25`;
+    await new Promise(r => setTimeout(r, 40));
+  }
+  status.textContent = 'Sending to the model…';
+  try {
+    const r = await fetch('/predict_frames', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ frames }) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || 'Prediction failed');
+    status.textContent = `Predicted: ${d.predicted}`;
+    setSubtitle(d.predicted);
+    speakText(d.predicted);
+    refresh();
+  } catch (e) {
+    status.textContent = 'Error: ' + e.message;
+  }
+  signing = false;
+}
+async function correctLast() {
+  if (!lastPred) { alert('No prediction to correct yet.'); return; }
+  const corrected = document.getElementById('correctSelect').value;
+  await fetch('/correct', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ predicted: lastPred.text, corrected }) });
+  refresh();
+}
+function speakText(text) {
+  if (!text) return;
+  speechSynthesis.cancel(); // stop the last sign speaking, so this one speaks at once
+  fetch('/speak', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text }) }).catch(() => {});
+  speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+}
+function speakLast() { if (lastPred) speakText(lastPred.text); }
+async function clearAll() { await fetch('/clear', { method: 'POST' }); refresh(); }
+async function sendSpeaker() {
+  const text = document.getElementById('speakerText').value.trim();
+  if (!text) return;
+  setSubtitle(text);
+  await fetch('/message', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: 'speaker', text }) });
+  document.getElementById('speakerText').value = '';
+  refresh();
+}
+const quickPhrases = ["Hi", "Hello", "How are you?", "I'm fine", "What about you?", "Good morning", "Good afternoon", "Good night", "Thanks", "You're welcome"];
+const phrasesDiv = document.getElementById('phrases');
+quickPhrases.forEach(p => {
+  const b = document.createElement('button');
+  b.textContent = p;
+  b.onclick = () => quickPhrase(p);
+  phrasesDiv.appendChild(b);
+});
+async function quickPhrase(text) {
+  setSubtitle(text);
+  await fetch('/message', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ from: 'speaker', text }) });
+  speakText(text);
+  refresh();
+}
+// Speech to text: spoken words appear as subtitles on the camera,
+// exactly like a recognised sign. Listens continuously until stopped,
+// shows words live while speaking (interim results).
+let listening = false;
+let speechRec = null;
+let lastSpokenAt = 0;
+function listen() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) { document.getElementById('stt').textContent = 'Browser speech recognition not available in this browser.'; return; }
+  if (listening) { stopListen(); return; }
+  const rec = new SR();
+  rec.lang = 'en-US';
+  rec.continuous = true;      // keep listening until stopped
+  rec.interimResults = true;  // show words live while speaking
+  speechRec = rec;
+  listening = true;
+  document.getElementById('listenBtn').textContent = '⏹ Stop listening';
+  document.getElementById('stt').textContent = 'Listening… speak now.';
+  rec.onresult = async (e) => {
+    let interim = '';
+    let finalText = '';
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      if (e.results[i].isFinal) finalText += e.results[i][0].transcript;
+      else interim += e.results[i][0].transcript;
+    }
+    const text = (finalText || interim).trim();
+    if (!text) return;
+    // Live words on the camera subtitle, exactly like a sign.
+    setSubtitle(text);
+    lastSpokenAt = Date.now();
+    document.getElementById('stt').textContent = text;
+    if (finalText) {
+      await fetch('/message', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: 'speaker', text: finalText.trim() }) });
+      refresh();
+    }
+  };
+  rec.onend = () => {
+    // Chrome stops after a pause; restart while still in listening mode.
+    if (listening) { try { rec.start(); } catch (err) {} }
+  };
+  rec.onerror = (e) => {
+    if (e.error === 'not-allowed') {
+      document.getElementById('stt').textContent = 'Microphone blocked — allow microphone access for this site and try again.';
+      stopListen();
+    }
+  };
+  rec.start();
+}
+function stopListen() {
+  listening = false;
+  if (speechRec) { try { speechRec.stop(); } catch (e) {} speechRec = null; }
+  document.getElementById('listenBtn').textContent = '🎤 Speak (browser speech recognition)';
+}
+refreshStatus();
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
